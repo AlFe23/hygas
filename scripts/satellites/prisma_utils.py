@@ -339,6 +339,9 @@ def prisma_read(filename):
         cw_swir = f["KDP_AUX/Cw_Swir_Matrix"][:]
         fwhm_swir = f["KDP_AUX/Fwhm_Swir_Matrix"][:]
 
+        flags_vnir = np.asarray(f.attrs["List_Cw_Vnir_Flags"])
+        flags_swir = np.asarray(f.attrs["List_Cw_Swir_Flags"])
+
         # Read scale factor and offset to transform DN to radiance physical value
         offset_swir = f.attrs["Offset_Swir"]
         scaleFactor_swir = f.attrs["ScaleFactor_Swir"]
@@ -367,26 +370,19 @@ def prisma_read(filename):
     vnir_cube_bip = np.rot90(vnir_cube_bip, k=-1, axes=(0, 1))  # Rotate 270 degrees counterclockwise
     swir_cube_bip = np.rot90(swir_cube_bip, k=-1, axes=(0, 1))  # Rotate 270 degrees counterclockwise
 
-    # Helper: slice CW/FWHM matrices to the spectral span that matches the cube,
-    # then drop columns with CW=0 (as SNAP reader does), and reorder to ascending wavelength.
-    def _slice_to_bands(arr, n_bands):
-        col_max = np.nanmax(arr, axis=0)
-        nz = np.where(col_max > 0)[0]
-        if nz.size == 0:
-            return arr[:, :n_bands]
-        first, last = int(nz[0]), int(nz[-1])
-        span = n_bands
-        start = max(0, first - max(0, span - (last - first + 1)))
-        stop = start + span
-        return arr[:, start:stop]
-
-    def _clean_cube(cube, cw_mat, fwhm_mat):
-        cw_slice = _slice_to_bands(cw_mat, cube.shape[2])
-        fwhm_slice = _slice_to_bands(fwhm_mat, cube.shape[2])
-        mask = np.nanmax(cw_slice, axis=0) > 0
-        cw_slice = cw_slice[:, mask]
-        fwhm_slice = fwhm_slice[:, mask]
-        cube = cube[:, :, mask]
+    def _clean_cube(cube, cw_mat, fwhm_mat, flags):
+        if flags.shape != (cube.shape[2],):
+            raise ValueError("PRISMA band flags must have one entry per native cube band.")
+        if cw_mat.shape != fwhm_mat.shape or cw_mat.shape[0] != cube.shape[0]:
+            raise ValueError("PRISMA CW and FWHM matrices must match the detector geometry.")
+        enabled = np.flatnonzero(flags > 0)
+        calibrated = np.flatnonzero(np.nanmax(cw_mat, axis=0) > 0)
+        widths = np.flatnonzero(np.nanmax(fwhm_mat, axis=0) > 0)
+        if not enabled.size or enabled.size != calibrated.size or not np.array_equal(calibrated, widths):
+            raise ValueError("Cannot pair PRISMA enabled bands with calibrated CW and FWHM columns.")
+        cube = cube[:, :, enabled]
+        cw_slice = cw_mat[:, calibrated]
+        fwhm_slice = fwhm_mat[:, calibrated]
         cw_vec = np.nanmean(cw_slice, axis=0)
         if cw_vec.size > 1 and cw_vec[0] > cw_vec[-1]:
             cw_slice = cw_slice[:, ::-1]
@@ -394,8 +390,8 @@ def prisma_read(filename):
             cube = cube[:, :, ::-1]
         return cube, cw_slice, fwhm_slice
 
-    VNIR_cube_clean, cw_vnir_clean, fwhm_vnir_clean = _clean_cube(vnir_cube_bip, cw_vnir, fwhm_vnir)
-    SWIR_cube_clean, cw_swir_clean, fwhm_swir_clean = _clean_cube(swir_cube_bip, cw_swir, fwhm_swir)
+    VNIR_cube_clean, cw_vnir_clean, fwhm_vnir_clean = _clean_cube(vnir_cube_bip, cw_vnir, fwhm_vnir, flags_vnir)
+    SWIR_cube_clean, cw_swir_clean, fwhm_swir_clean = _clean_cube(swir_cube_bip, cw_swir, fwhm_swir, flags_swir)
 
     # Concatenate in ascending wavelength order (VNIR then SWIR)
     concatenated_cube = np.concatenate((VNIR_cube_clean, SWIR_cube_clean), axis=2)
